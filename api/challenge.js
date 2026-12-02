@@ -11,19 +11,51 @@
  * length); the signature is checked offline with ms-extreme's
  * tools/steam/clear-code.mjs, the same as for codes typed into the form.
  *
- * The form opens and closes the event (accepting responses), so this function
- * needs no dates of its own. Each challenge round gets a new form: change FORM.
+ * Each round has its own form, and this function picks the round by the time
+ * an entry arrives (designer 2026-12-02: no deploy at the changeover, which
+ * falls at 00:59 in Korea). From round 2 a round ends on the game day - 00:00
+ * UTC on a Wednesday, the same moment the game's ranked weeks and launch
+ * events turn over - and the next round starts the moment the last one ends.
+ * Round table and the reasons: ms-extreme promo/demo-event/CHALLENGE_SCHEDULE.md.
+ * The form's own "accepting responses" switch stays the final word: a closed
+ * form is reported as closed even inside its window.
  */
-const FORM = {
-  // BOOMSIDE Challenge #1 (2026-11-25 to 12-15 23:59 Beijing time)
-  id: '1FAIpQLSfCG80E_zsk13nKiyB5dI6H_dqIuGB-U3XWxyYLyCijB4U2AA',
-  code: 'entry.489924890',
-  email: 'entry.1732356815',
-  consent: 'entry.480696173',
+const FORM_FIELDS = {
   consentText: 'We use your email only to contact winners and send keys, and delete it within 30 days after the event. I agree.',
   // Shown on the form's own pages; how the reply is told apart.
   doneText: 'Your entry is in.',
   closedText: 'not accepting entries',
+};
+
+/** A round runs from `opens` (inclusive) to `closes` (exclusive), UTC. */
+const ROUNDS = [
+  {
+    // BOOMSIDE Challenge #1 (2026-11-25 to 12-15 23:59 Beijing time); the form opened 11-21.
+    round: 1,
+    opens: '2026-11-20T00:00:00Z',
+    closes: '2026-12-15T15:59:00Z',
+    id: '1FAIpQLSfCG80E_zsk13nKiyB5dI6H_dqIuGB-U3XWxyYLyCijB4U2AA',
+    code: 'entry.489924890',
+    email: 'entry.1732356815',
+    consent: 'entry.480696173',
+  },
+  {
+    // BOOMSIDE Challenge #2 (2026-12-16 00:59 KST to 2027-01-06 09:00 KST, 3 weeks).
+    // The separate English entry form for round 2.
+    round: 2,
+    opens: '2026-12-15T15:59:00Z',
+    closes: '2027-01-06T00:00:00Z',
+    id: '1FAIpQLScKu-v5EPijzs2C_L4RPl9Y7b3Y86b0yLKeMyc6ZZQcNA3-Sw',
+    code: 'entry.1630363381',
+    email: 'entry.1339355579',
+    consent: 'entry.73068129',
+  },
+];
+
+/** The round open at a moment, or null between and after rounds. */
+const roundAt = (now = new Date()) => {
+  const t = now.getTime();
+  return ROUNDS.find((r) => Date.parse(r.opens) <= t && t < Date.parse(r.closes)) ?? null;
 };
 
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -64,26 +96,37 @@ module.exports = async (req, res) => {
   if (!codeShapeOk(code)) { res.status(400).json({ ok: false, reason: 'bad-code' }); return; }
   if (!emailOk(email)) { res.status(400).json({ ok: false, reason: 'bad-email' }); return; }
 
+  const round = roundAt();
+  if (!round) { res.status(409).json({ ok: false, reason: 'closed' }); return; }
+  if (!round.id) {
+    console.error(`[challenge] round ${round.round} is open but has no form yet`);
+    res.status(502).json({ ok: false, reason: 'upstream' }); return;
+  }
+
   const form = new URLSearchParams();
-  form.set(FORM.code, code);
-  form.set(FORM.email, email);
-  form.set(FORM.consent, FORM.consentText);
+  form.set(round.code, code);
+  form.set(round.email, email);
+  form.set(round.consent, FORM_FIELDS.consentText);
   try {
-    const reply = await fetch(`https://docs.google.com/forms/d/e/${FORM.id}/formResponse`, {
+    const reply = await fetch(`https://docs.google.com/forms/d/e/${round.id}/formResponse`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
       signal: AbortSignal.timeout(10000),
     });
     const page = await reply.text();
-    if (page.includes(FORM.doneText)) { res.status(200).json({ ok: true }); return; }
-    if (reply.url.includes('closedform') || page.includes(FORM.closedText)) {
+    if (page.includes(FORM_FIELDS.doneText)) { res.status(200).json({ ok: true }); return; }
+    if (reply.url.includes('closedform') || page.includes(FORM_FIELDS.closedText) || page.includes('no longer accepting responses') || page.includes('더 이상 응답을 받지 않습니다')) {
       res.status(409).json({ ok: false, reason: 'closed' }); return;
     }
-    console.error('[challenge] unexpected form reply', reply.status, reply.url);
+    console.error(`[challenge] round ${round.round}: unexpected form reply`, reply.status, reply.url);
     res.status(502).json({ ok: false, reason: 'upstream' });
   } catch (error) {
     console.error('[challenge] form request failed', error);
     res.status(502).json({ ok: false, reason: 'upstream' });
   }
 };
+
+// For checks outside Vercel (not a route): the round table and how a moment is read.
+module.exports.ROUNDS = ROUNDS;
+module.exports.roundAt = roundAt;
